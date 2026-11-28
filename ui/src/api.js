@@ -157,10 +157,19 @@ async function sendRequest(path, options, canRetry = true) {
 
   if (!res.ok) {
     const detail = await res.json().then(d => d.detail).catch(() => res.statusText);
-    throw new Error(detail || `Request failed (${res.status})`);
+    const err = new Error(formatDetail(detail) || `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
   }
 
   return res;
+}
+
+// FastAPI sends a string detail for HTTPException and a list of {msg, ...} for a 422.
+function formatDetail(detail) {
+  if (typeof detail === "string") return detail;
+  if (Array.isArray(detail)) return detail.map(d => d?.msg ?? String(d)).join("; ");
+  return null;
 }
 
 // ── Auth functions ────────────────────────────────────────────────────────────

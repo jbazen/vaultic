@@ -53,17 +53,17 @@ export default function OperatingCostModal({ open, cost, projects, onClose, onSa
       category: form.category,
       cycle: form.cycle,
       amount: form.amount === "" ? null : Number(form.amount),
-      start_date: form.start_date || null,
       end_date: form.end_date || null,
       renewal_date: form.renewal_date || null,
       source: form.source,
       notes: form.notes.trim() || null,
     };
     try {
+      // An empty "Starts" is left out: the server defaults it on create and keeps it on edit.
+      if (form.start_date) body.start_date = form.start_date;
       if (cost) {
         await updateOperatingCost(cost.id, body);
       } else {
-        if (!body.start_date) delete body.start_date;
         await addOperatingCost(body);
       }
       onSaved();

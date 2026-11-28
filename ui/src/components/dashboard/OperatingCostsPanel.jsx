@@ -5,7 +5,7 @@ import OperatingCostModal from "./OperatingCostModal.jsx";
 const money = (n) => n.toLocaleString("en-US", { style: "currency", currency: "USD" });
 const CATEGORY_LABELS = { hosting: "Hosting", api: "API", domain: "Domain", subscription: "Subscription", backup: "Backup" };
 const CYCLE_LABELS = { monthly: "a month", yearly: "a year", one_time: "one-time", usage: "usage-based" };
-const UPCOMING_LABELS = { renewal: "renews", ends: "ends" };
+const UPCOMING_LABELS = { renewal: "renews", ends: "ends", starts: "starts" };
 
 function sourceLabel(row, anthropic) {
   if (row.source === "auto_anthropic") {
@@ -24,7 +24,7 @@ function Chip({ children, color = "var(--yellow)" }) {
 function AmountCell({ row, plaid }) {
   if (row.display_amount == null) return <Chip>Needs amount</Chip>;
   if (row.source === "estimate_plaid") {
-    return <>{plaid.active_items} × {money(row.amount)} <span style={{ color: "var(--text2)" }}>per bank</span></>;
+    return <>{plaid.items} × {money(row.amount)} <span style={{ color: "var(--text2)" }}>per bank</span></>;
   }
   return <>{money(row.display_amount)} <span style={{ color: "var(--text2)" }}>{CYCLE_LABELS[row.cycle]}</span></>;
 }
@@ -37,12 +37,47 @@ function PerMonthCell({ row }) {
   return money(row.monthly_amount);
 }
 
+// Last month vs this month for a usage-based row. The Anthropic row compares a
+// projection of this month (month so far scaled by days elapsed) with last month.
+function UsageTrend({ row, anthropic }) {
+  const note = { fontSize: 11, color: "var(--text2)" };
+  if (row.source === "auto_anthropic") {
+    const { this_month: thisMonth, last_month: lastMonth, projected, spike, fetched_at: fetchedAt } = anthropic;
+    return (
+      <div style={note}>
+        {lastMonth == null && thisMonth == null ? "No history yet" : (
+          <>
+            Last month {lastMonth != null ? money(lastMonth) : "—"}
+            {" · "}this month so far {thisMonth != null ? money(thisMonth) : "—"}
+            {projected != null && <> · on pace for {money(projected)}</>}
+          </>
+        )}
+        {spike && (
+          <div style={{ color: "var(--yellow)", fontWeight: 600 }}>
+            ▲ Spike: on pace for {Math.round((projected / lastMonth - 1) * 100)}% more than last month
+          </div>
+        )}
+        {anthropic.configured && <div>{fetchedAt ? `Last pulled ${fetchedAt.slice(0, 10)}` : "Not pulled yet"}</div>}
+      </div>
+    );
+  }
+  if (row.cycle !== "usage") return null;
+  const { usage_this_month: now, usage_last_month: last } = row;
+  if (now == null && last == null) return <div style={note}>No history yet</div>;
+  return (
+    <div style={note}>
+      Last month {last != null ? money(last) : "—"} · this month {now != null ? money(now) : "—"}
+    </div>
+  );
+}
+
 // Self-contained Dashboard section (#183): fetches its own data.
 export default function OperatingCostsPanel() {
   const [data, setData] = useState(null);
   const [error, setError] = useState(null);
   const [modal, setModal] = useState(null);          // null | { cost: row | null }
   const [confirmId, setConfirmId] = useState(null);
+  const [hidden, setHidden] = useState(false);       // the panel is for the owner (admin) only
   const mountedRef = useRef(true);
 
   const load = useCallback(async () => {
@@ -52,7 +87,9 @@ export default function OperatingCostsPanel() {
       setData(result);
       setError(null);
     } catch (e) {
-      if (mountedRef.current) setError(e.message || "Could not load operating costs");
+      if (!mountedRef.current) return;
+      if (e.status === 403) setHidden(true);
+      else setError(e.message || "Could not load operating costs");
     }
   }, []);
 
@@ -89,6 +126,8 @@ export default function OperatingCostsPanel() {
     setModal(null);
     await load();
   }
+
+  if (hidden) return null;
 
   if (!data) {
     return (
@@ -127,6 +166,14 @@ export default function OperatingCostsPanel() {
         <div className="status-banner warn" role="status">
           Anthropic costs aren't pulled automatically yet: ANTHROPIC_ADMIN_API_KEY is missing on the server.
           Until it is set, the Anthropic row uses the amount you enter.
+        </div>
+      )}
+
+      {anthropic.configured && anthropic.stale && (
+        <div className="status-banner warn" role="status">
+          The Anthropic feed has no data for this month or hasn't updated in over 2 days
+          ({anthropic.fetched_at ? `last pulled ${anthropic.fetched_at.slice(0, 10)}` : "never pulled"}).
+          Check the admin key and the server log.
         </div>
       )}
 
@@ -170,12 +217,10 @@ export default function OperatingCostsPanel() {
                   <td className="td-cell">
                     <div>{row.service}</div>
                     {row.notes && <div style={{ fontSize: 11, color: "var(--text2)", maxWidth: 320 }}>{row.notes}</div>}
-                    {row.source === "auto_anthropic" && anthropic.last_month != null && (
-                      <div style={{ fontSize: 11, color: "var(--text2)" }}>
-                        Last month {money(anthropic.last_month)}
-                        {anthropic.this_month != null && <> · this month {money(anthropic.this_month)}</>}
-                      </div>
+                    {row.next_renewal && row.status !== "ended" && (
+                      <div style={{ fontSize: 11, color: "var(--text2)" }}>Renews {row.next_renewal}</div>
                     )}
+                    <UsageTrend row={row} anthropic={anthropic} />
                   </td>
                   <td className="td-cell dim">{row.project}</td>
                   <td className="td-cell dim">{CATEGORY_LABELS[row.category]}</td>

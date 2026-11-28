@@ -12,8 +12,8 @@ function summary(rows, over = {}) {
   return {
     rows, total_monthly: total, unknown_count: rows.filter(r => r.status === "unknown").length,
     upcoming: [],
-    anthropic: { configured: true, this_month: 4.5, last_month: 3.25, fetched_at: null },
-    plaid: { active_items: 2, per_item_price: null },
+    anthropic: { configured: true, this_month: 4.5, last_month: 3.25, projected: 5, spike: false, stale: false, fetched_at: "2026-11-27T05:30:00+00:00" },
+    plaid: { items: 2, per_item_price: null },
     ...over,
   };
 }
@@ -72,7 +72,7 @@ test.describe("Operating costs panel", () => {
 
   test("warns when the Anthropic admin key is missing", async ({ page }) => {
     await mockAllAPIs(page);
-    await mockCosts(page, [row(1, {})], { anthropic: { configured: false, this_month: null, last_month: null, fetched_at: null } });
+    await mockCosts(page, [row(1, {})], { anthropic: { configured: false, this_month: null, last_month: null, projected: null, spike: false, stale: false, fetched_at: null } });
     await loginOnly(page);
     await expect(page.locator("#operating-costs").getByRole("status")).toContainText("ANTHROPIC_ADMIN_API_KEY");
   });
@@ -125,5 +125,90 @@ test.describe("Operating costs panel", () => {
     await panel.getByRole("button", { name: "Confirm delete Old thing" }).click();
     await expect(panel.getByRole("row", { name: /Old thing/ })).toHaveCount(0);
     expect(requests[0]).toMatchObject({ method: "DELETE", id: 1 });
+  });
+
+  test("shows nothing when the server answers 403 (not the owner)", async ({ page }) => {
+    await mockAllAPIs(page);
+    await page.route("**/api/operating-costs", r =>
+      r.fulfill({ status: 403, json: { detail: "Admin access required" } }));
+    await loginOnly(page);
+    await expect(page.locator("#operating-costs")).toHaveCount(0);
+    await expect(page.getByText("Monthly operating costs")).toHaveCount(0);
+    await expect(page.getByText("Admin access required")).toHaveCount(0);
+  });
+
+  test("warns when the Anthropic feed has gone stale and shows when it was last pulled", async ({ page }) => {
+    await mockAllAPIs(page);
+    const anthropic = { configured: true, this_month: null, last_month: 9, projected: null, spike: false, stale: true, fetched_at: "2026-11-20T05:30:00+00:00" };
+    await mockCosts(page, [row(1, { service: "Anthropic API", source: "auto_anthropic", cycle: "usage" })], { anthropic });
+    await loginOnly(page);
+    const panel = page.locator("#operating-costs");
+    await expect(panel.getByRole("status")).toContainText("last pulled 2026-11-20");
+    await expect(panel.getByRole("row", { name: /Anthropic API/ })).toContainText("Last pulled 2026-11-20");
+  });
+
+  test("flags a projected spike with text, not only color", async ({ page }) => {
+    await mockAllAPIs(page);
+    const anthropic = { configured: true, this_month: 15, last_month: 20, projected: 30, spike: true, stale: false, fetched_at: "2026-11-27T05:30:00+00:00" };
+    await mockCosts(page, [row(1, { service: "Anthropic API", source: "auto_anthropic", cycle: "usage" })], { anthropic });
+    await loginOnly(page);
+    const line = page.locator("#operating-costs").getByRole("row", { name: /Anthropic API/ });
+    await expect(line).toContainText("Spike: on pace for 50% more than last month");
+    await expect(line).toContainText("Last month $20.00");
+  });
+
+  test("usage rows show last month vs this month, or no history yet", async ({ page }) => {
+    await mockAllAPIs(page);
+    await mockCosts(page, [
+      row(1, { service: "With history", cycle: "usage", usage_this_month: 3, usage_last_month: 2 }),
+      row(2, { service: "Fresh usage", cycle: "usage", usage_this_month: null, usage_last_month: null }),
+    ]);
+    await loginOnly(page);
+    const panel = page.locator("#operating-costs");
+    await expect(panel.getByRole("row", { name: /With history/ })).toContainText("Last month $2.00 · this month $3.00");
+    await expect(panel.getByRole("row", { name: /Fresh usage/ })).toContainText("No history yet");
+  });
+
+  test("upcoming lists a start date and a yearly renewal rolls forward", async ({ page }) => {
+    await mockAllAPIs(page);
+    await mockCosts(page, [row(1, { service: "Domain", cycle: "yearly", renewal_date: "2025-12-05", next_renewal: "2026-12-05" })], {
+      upcoming: [{ id: 2, service: "New plan", project: "Proj", date: "2026-12-10", kind: "starts" }],
+    });
+    await loginOnly(page);
+    const panel = page.locator("#operating-costs");
+    await expect(panel.getByText("starts 2026-12-10")).toBeVisible();
+    await expect(panel.getByRole("row", { name: /Domain/ })).toContainText("Renews 2026-12-05");
+  });
+
+  test("clearing Starts leaves it out of the edit request", async ({ page }) => {
+    await mockAllAPIs(page);
+    const requests = await mockCosts(page, [row(1, { service: "Edit me" })]);
+    await loginOnly(page);
+    const panel = page.locator("#operating-costs");
+    await panel.getByRole("button", { name: "Edit Edit me" }).click();
+    const dialog = page.getByRole("dialog", { name: "Edit cost" });
+    await dialog.getByLabel("Starts").fill("");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog).toHaveCount(0);
+    expect(requests[0].method).toBe("PATCH");
+    expect(requests[0].body).not.toHaveProperty("start_date");
+  });
+
+  test("a 422 shows readable messages, not [object Object]", async ({ page }) => {
+    await mockAllAPIs(page);
+    await mockCosts(page, []);
+    await page.route("**/api/operating-costs", async r => {
+      if (r.request().method() === "POST") {
+        return r.fulfill({ status: 422, json: { detail: [{ msg: "Input should be 'monthly'", loc: ["body", "cycle"] }] } });
+      }
+      return r.fallback();
+    });
+    await loginOnly(page);
+    await page.locator("#operating-costs").getByRole("button", { name: "+ Add cost" }).click();
+    const dialog = page.getByRole("dialog", { name: "Add cost" });
+    await dialog.getByLabel("Service").fill("X");
+    await dialog.getByLabel("Project").fill("Y");
+    await dialog.getByRole("button", { name: "Save" }).click();
+    await expect(dialog.getByRole("alert")).toHaveText("Input should be 'monthly'");
   });
 });

@@ -63,8 +63,8 @@ export async function mockAllAPIs(page) {
   // ── Operating costs (#183): an empty panel unless a test adds rows ──
   await page.route("**/api/operating-costs", r =>
     r.fulfill({ json: { rows: [], total_monthly: 0, unknown_count: 0, upcoming: [],
-      anthropic: { configured: true, this_month: null, last_month: null, fetched_at: null },
-      plaid: { active_items: 0, per_item_price: null } } }));
+      anthropic: { configured: true, this_month: null, last_month: null, projected: null, spike: false, stale: false, fetched_at: null },
+      plaid: { items: 0, per_item_price: null } } }));
 }
 
 /**
