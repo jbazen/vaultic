@@ -1,0 +1,261 @@
+"""Operating costs (#183): roll-up, seeding, CRUD, per-user isolation, feeds."""
+from datetime import date
+
+import pytest
+
+from api.auth import create_token
+from api.routers.operating_costs import SEED_ROWS, build_summary, compute_row, upcoming_changes
+from tests.conftest import _test_get_db
+
+TODAY = date(2026, 11, 28)
+
+
+@pytest.fixture(autouse=True)
+def _clean(monkeypatch):
+    monkeypatch.delenv("ANTHROPIC_ADMIN_API_KEY", raising=False)
+    yield
+    with _test_get_db() as conn:
+        conn.execute("DELETE FROM operating_costs")
+        conn.execute("DELETE FROM operating_costs_seeded")
+        conn.execute("DELETE FROM operating_cost_usage")
+        conn.execute("DELETE FROM plaid_items WHERE item_id LIKE 'ZZOC_%'")
+        conn.execute("DELETE FROM users WHERE username = 'zzoc_other'")
+        conn.commit()
+
+
+def _row(**kw):
+    base = {"id": 1, "service": "Svc", "project": "P", "category": "api", "amount": 10.0,
+            "cycle": "monthly", "start_date": "2026-01-01", "end_date": None,
+            "renewal_date": None, "source": "manual", "notes": None}
+    return {**base, **kw}
+
+
+def _summary(rows, usage=None, plaid=0, configured=False):
+    return build_summary(rows, TODAY, usage or {}, plaid, configured)
+
+
+def _other_headers():
+    with _test_get_db() as conn:
+        conn.execute("INSERT INTO users (username, password_hash, is_active) VALUES ('zzoc_other', 'x', 1)")
+        conn.commit()
+    return {"Authorization": f"Bearer {create_token('zzoc_other')}"}
+
+
+def _body(**kw):
+    return {"service": "Thing", "project": "Proj", "category": "api", "cycle": "monthly",
+            "amount": 5, **kw}
+
+
+# ── pure roll-up ──────────────────────────────────────────────────────────────
+
+class TestRollUp:
+    def test_monthly_counts_as_entered(self):
+        assert _summary([_row(amount=20)])["total_monthly"] == 20
+
+    def test_yearly_is_divided_by_twelve(self):
+        s = _summary([_row(amount=120, cycle="yearly")])
+        assert s["total_monthly"] == 10
+        assert s["rows"][0]["monthly_amount"] == 10
+
+    def test_one_time_is_excluded(self):
+        s = _summary([_row(amount=5, cycle="one_time"), _row(id=2, amount=3)])
+        assert s["total_monthly"] == 3
+        assert s["rows"][0]["status"] == "one_time"
+        assert s["rows"][0]["monthly_amount"] is None
+
+    def test_usage_counts_as_entered(self):
+        assert _summary([_row(amount=7.5, cycle="usage")])["total_monthly"] == 7.5
+
+    def test_ended_row_is_excluded_after_its_end_date(self):
+        helius = _row(amount=49, end_date="2026-12-07")
+        assert compute_row(helius, date(2026, 12, 7), {}, 0, False)["status"] == "active"
+        after = compute_row(helius, date(2026, 12, 8), {}, 0, False)
+        assert after["status"] == "ended"
+        assert build_summary([helius], date(2026, 12, 8), {}, 0, False)["total_monthly"] == 0
+
+    def test_future_start_is_excluded(self):
+        s = _summary([_row(start_date="2026-12-01")])
+        assert s["total_monthly"] == 0
+        assert s["rows"][0]["status"] == "scheduled"
+
+    def test_null_amount_is_unknown_and_not_in_total(self):
+        s = _summary([_row(amount=None), _row(id=2, amount=4)])
+        assert s["total_monthly"] == 4
+        assert s["unknown_count"] == 1
+        assert s["rows"][0]["status"] == "unknown"
+
+    def test_ended_row_with_null_amount_is_not_unknown(self):
+        assert _summary([_row(amount=None, end_date="2026-01-01")])["unknown_count"] == 0
+
+    def test_total_is_rounded_to_cents(self):
+        assert _summary([_row(amount=10.46, cycle="yearly")])["total_monthly"] == 0.87
+
+
+class TestEstimates:
+    def test_plaid_multiplies_per_item_price_by_item_count(self):
+        s = _summary([_row(source="estimate_plaid", amount=2.5)], plaid=3)
+        assert s["total_monthly"] == 7.5
+
+    def test_plaid_without_a_price_is_unknown(self):
+        s = _summary([_row(source="estimate_plaid", amount=None)], plaid=3)
+        assert s["unknown_count"] == 1
+
+    def test_anthropic_uses_month_to_date_when_configured(self):
+        row = _row(source="auto_anthropic", cycle="usage", amount=1.0)
+        s = _summary([row], usage={"2026-11": 4.25, "2026-10": 9.0}, configured=True)
+        assert s["total_monthly"] == 4.25
+
+    def test_anthropic_falls_back_to_manual_amount_without_key(self):
+        row = _row(source="auto_anthropic", cycle="usage", amount=1.0)
+        s = _summary([row], usage={"2026-11": 4.25}, configured=False)
+        assert s["total_monthly"] == 1.0
+
+    def test_anthropic_without_amount_or_data_is_unknown(self):
+        row = _row(source="auto_anthropic", cycle="usage", amount=None)
+        assert _summary([row], configured=True)["unknown_count"] == 1
+
+
+class TestUpcoming:
+    def test_window_is_today_through_thirty_days(self):
+        rows = [
+            _row(id=1, service="today", renewal_date="2026-11-28"),
+            _row(id=2, service="edge", end_date="2026-12-28"),
+            _row(id=3, service="past", renewal_date="2026-11-27"),
+            _row(id=4, service="late", renewal_date="2026-12-29"),
+        ]
+        got = upcoming_changes(rows, TODAY)
+        assert [(i["service"], i["kind"]) for i in got] == [("today", "renewal"), ("edge", "ends")]
+
+    def test_sorted_by_date(self):
+        rows = [_row(id=1, service="b", end_date="2026-12-07"), _row(id=2, service="a", renewal_date="2026-12-01")]
+        assert [i["date"] for i in upcoming_changes(rows, TODAY)] == ["2026-12-01", "2026-12-07"]
+
+
+# ── endpoints ─────────────────────────────────────────────────────────────────
+
+class TestAuth:
+    @pytest.mark.parametrize("method,path", [
+        ("get", "/api/operating-costs"), ("post", "/api/operating-costs"),
+        ("patch", "/api/operating-costs/1"), ("delete", "/api/operating-costs/1"),
+    ])
+    def test_requires_token(self, client, method, path):
+        assert getattr(client, method)(path).status_code == 401
+
+
+class TestSeeding:
+    def test_first_get_seeds_every_row(self, client, auth_headers):
+        data = client.get("/api/operating-costs", headers=auth_headers).json()
+        assert len(data["rows"]) == len(SEED_ROWS)
+        by_service = {r["service"]: r for r in data["rows"]}
+        assert by_service["AWS Lightsail 2 GB server"]["amount"] == 12.00
+        assert by_service["Helius RPC Developer plan"]["end_date"] == "2026-12-07"
+        assert by_service["Claude subscription"]["amount"] is None
+
+    def test_seeds_once_and_deleted_rows_stay_deleted(self, client, auth_headers):
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        assert client.delete(f"/api/operating-costs/{rows[0]['id']}", headers=auth_headers).json()["ok"]
+        again = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        assert len(again) == len(SEED_ROWS) - 1
+        assert rows[0]["id"] not in {r["id"] for r in again}
+
+    def test_total_matches_seeded_known_amounts(self, client, auth_headers):
+        data = client.get("/api/operating-costs", headers=auth_headers).json()
+        expected = 12 + 10.46 / 12 + (49 if date.today() <= date(2026, 12, 7) else 0)
+        assert data["total_monthly"] == pytest.approx(expected, abs=0.01)
+        assert data["unknown_count"] == sum(1 for r in SEED_ROWS if r[3] is None)
+
+
+class TestCrud:
+    def test_create_update_delete(self, client, auth_headers):
+        client.get("/api/operating-costs", headers=auth_headers)
+        made = client.post("/api/operating-costs", headers=auth_headers, json=_body(service="ZZ new")).json()
+        assert made["ok"] and made["id"]
+        cid = made["id"]
+        assert client.patch(f"/api/operating-costs/{cid}", headers=auth_headers,
+                            json={"amount": 9.5, "notes": "hi"}).json()["ok"]
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        row = next(r for r in rows if r["id"] == cid)
+        assert row["amount"] == 9.5 and row["notes"] == "hi" and row["service"] == "ZZ new"
+        assert row["start_date"] == date.today().isoformat()
+        assert client.delete(f"/api/operating-costs/{cid}", headers=auth_headers).json()["ok"]
+
+    def test_patch_can_clear_amount_and_end_date(self, client, auth_headers):
+        cid = client.post("/api/operating-costs", headers=auth_headers,
+                          json=_body(end_date="2026-12-01")).json()["id"]
+        client.patch(f"/api/operating-costs/{cid}", headers=auth_headers,
+                     json={"amount": None, "end_date": None})
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        row = next(r for r in rows if r["id"] == cid)
+        assert row["amount"] is None and row["end_date"] is None
+
+    @pytest.mark.parametrize("bad", [
+        {"cycle": "weekly"}, {"category": "food"}, {"amount": -1}, {"source": "magic"},
+        {"service": ""}, {"start_date": "not-a-date"},
+    ])
+    def test_validation_errors(self, client, auth_headers, bad):
+        assert client.post("/api/operating-costs", headers=auth_headers, json=_body(**bad)).status_code == 422
+
+    def test_patch_validation_and_required_fields(self, client, auth_headers):
+        cid = client.post("/api/operating-costs", headers=auth_headers, json=_body()).json()["id"]
+        assert client.patch(f"/api/operating-costs/{cid}", headers=auth_headers, json={"cycle": "daily"}).status_code == 422
+        assert client.patch(f"/api/operating-costs/{cid}", headers=auth_headers, json={"service": None}).status_code == 422
+
+    def test_missing_row_is_404(self, client, auth_headers):
+        assert client.patch("/api/operating-costs/999999", headers=auth_headers, json={"amount": 1}).status_code == 404
+        assert client.delete("/api/operating-costs/999999", headers=auth_headers).status_code == 404
+
+
+class TestIsolation:
+    def test_other_users_row_is_404_and_untouched(self, client, auth_headers):
+        cid = client.post("/api/operating-costs", headers=auth_headers, json=_body()).json()["id"]
+        other = _other_headers()
+        assert client.patch(f"/api/operating-costs/{cid}", headers=other, json={"amount": 1}).status_code == 404
+        assert client.delete(f"/api/operating-costs/{cid}", headers=other).status_code == 404
+        mine = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        assert next(r for r in mine if r["id"] == cid)["amount"] == 5
+
+    def test_each_user_gets_their_own_seed(self, client, auth_headers):
+        client.get("/api/operating-costs", headers=auth_headers)
+        other = client.get("/api/operating-costs", headers=_other_headers()).json()["rows"]
+        assert len(other) == len(SEED_ROWS)
+        with _test_get_db() as conn:
+            n = conn.execute("SELECT COUNT(DISTINCT username) AS n FROM operating_costs").fetchone()["n"]
+        assert n == 2
+
+
+class TestFeeds:
+    def test_plaid_estimate_counts_only_items_without_errors(self, client, auth_headers):
+        with _test_get_db() as conn:
+            conn.execute("INSERT INTO plaid_items (item_id, access_token_enc) VALUES ('ZZOC_1', 'x')")
+            conn.execute("INSERT INTO plaid_items (item_id, access_token_enc) VALUES ('ZZOC_2', 'x')")
+            conn.execute("INSERT INTO plaid_items (item_id, access_token_enc, error_code) VALUES ('ZZOC_3', 'x', 'ITEM_LOGIN_REQUIRED')")
+            conn.commit()
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        plaid = next(r for r in rows if r["source"] == "estimate_plaid")
+        client.patch(f"/api/operating-costs/{plaid['id']}", headers=auth_headers, json={"amount": 3})
+        data = client.get("/api/operating-costs", headers=auth_headers).json()
+        assert data["plaid"] == {"active_items": 2, "per_item_price": 3.0}
+        assert next(r for r in data["rows"] if r["id"] == plaid["id"])["monthly_amount"] == 6.0
+
+    def test_anthropic_key_missing_falls_back_to_manual(self, client, auth_headers):
+        with _test_get_db() as conn:
+            conn.execute("INSERT INTO operating_cost_usage (source, month, amount) VALUES ('auto_anthropic', ?, 8.0)",
+                         (date.today().strftime("%Y-%m"),))
+            conn.commit()
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        row = next(r for r in rows if r["source"] == "auto_anthropic")
+        data = client.get("/api/operating-costs", headers=auth_headers).json()
+        assert data["anthropic"]["configured"] is False
+        assert data["anthropic"]["this_month"] == 8.0
+        assert row["monthly_amount"] is None and row["status"] == "unknown"
+
+    def test_anthropic_value_is_used_once_key_is_set(self, client, auth_headers, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_ADMIN_API_KEY", "sk-ant-admin-test")
+        month = date.today().strftime("%Y-%m")
+        with _test_get_db() as conn:
+            conn.execute("INSERT INTO operating_cost_usage (source, month, amount) VALUES ('auto_anthropic', ?, 8.0)", (month,))
+            conn.commit()
+        data = client.get("/api/operating-costs", headers=auth_headers).json()
+        row = next(r for r in data["rows"] if r["source"] == "auto_anthropic")
+        assert data["anthropic"]["configured"] is True
+        assert row["monthly_amount"] == 8.0 and row["status"] == "active"

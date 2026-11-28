@@ -1,6 +1,7 @@
 import logging
 import os
 import time
+from datetime import datetime, timedelta, timezone
 from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 
@@ -19,7 +20,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from api.database import init_db
 from api.dependencies import get_current_user, get_client_ip
-from api.routers import auth, plaid, accounts, net_worth, manual, pdf, crypto, push, market, ticker_feed, investor360, insperity, voya, linked_accounts
+from api.routers import auth, plaid, accounts, net_worth, manual, pdf, crypto, push, market, ticker_feed, investor360, insperity, voya, linked_accounts, operating_costs
 from api import security_log
 
 logging.basicConfig(level=logging.INFO)
@@ -43,6 +44,13 @@ async def lifespan(app: FastAPI):
         # Spread evenly every 6 hours to catch morning, midday, evening, and overnight transactions.
         for hour, job_id in [(2, "sync_02"), (8, "sync_08"), (14, "sync_14"), (20, "sync_20")]:
             scheduler.add_job(sync_all, "cron", hour=hour, minute=0, id=job_id)
+        # Anthropic spend for the Dashboard's operating-costs panel (#183): daily,
+        # and once shortly after startup so a fresh deploy shows numbers.
+        from api.anthropic_costs import refresh_anthropic_costs
+        scheduler.add_job(refresh_anthropic_costs, "cron", hour=5, minute=30, id="anthropic_costs")
+        scheduler.add_job(refresh_anthropic_costs, "date",
+                          run_date=datetime.now(timezone.utc) + timedelta(seconds=30),
+                          id="anthropic_costs_startup")
         scheduler.start()
         security_log.log_server_event("Scheduler started — syncs at 02:00, 08:00, 14:00, 20:00 UTC")
 
@@ -159,6 +167,7 @@ app.include_router(investor360.router)
 app.include_router(insperity.router)
 app.include_router(voya.router)
 app.include_router(linked_accounts.router, dependencies=[Depends(get_current_user)])
+app.include_router(operating_costs.router, dependencies=[Depends(get_current_user)])
 
 
 @app.get("/api/health")
