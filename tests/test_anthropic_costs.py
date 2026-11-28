@@ -121,3 +121,15 @@ def test_network_error_and_bad_payload_are_swallowed():
     bad = _client(lambda request: httpx.Response(200, json={"data": [_row("abc")], "has_more": False}))
     assert anthropic_costs.refresh_anthropic_costs(TODAY, bad) is False
     assert _stored() == {}
+
+
+def test_the_apis_data_refreshed_at_is_stored_with_the_month():
+    def handler(request):
+        return httpx.Response(200, json={"data": [_row("100.000000")], "has_more": False,
+                                         "data_refreshed_at": "2026-11-28T09:15:00Z"})
+
+    anthropic_costs.refresh_anthropic_costs(TODAY, _client(handler))
+    with _test_get_db() as conn:
+        stored = {r["month"]: r["data_refreshed_at"] for r in conn.execute(
+            "SELECT month, data_refreshed_at FROM operating_cost_usage")}
+    assert stored["2026-11"] == "2026-11-28T09:15:00Z"

@@ -41,18 +41,22 @@ def _previous_month_start(d: date) -> date:
             else first.replace(month=first.month - 1))
 
 
-def _fetch_total_dollars(client: httpx.Client, key: str, start: date, end: date | None) -> float:
-    """Sum the cost rows of one date range, following pages. The API returns decimal strings in cents."""
+def _fetch_total_dollars(client: httpx.Client, key: str, start: date,
+                         end: date | None) -> tuple[float, str | None]:
+    """Sum the cost rows of one date range, following pages, and return it with the API's
+    data_refreshed_at (usage after that time is missing). Amounts are decimal strings in cents."""
     headers = {"x-api-key": key, "anthropic-version": API_VERSION, "anthropic-beta": BETA}
     params: dict[str, str] = {"starting_at": f"{start.isoformat()}T00:00:00Z", "limit": "1000"}
     if end is not None:
         params["ending_at"] = f"{end.isoformat()}T00:00:00Z"
     total_cents = Decimal(0)
     seen_pages: set[str] = set()
+    refreshed_at = None
     for _ in range(MAX_PAGES):
         resp = client.get(COST_URL, headers=headers, params=params, timeout=30)
         resp.raise_for_status()
         body = resp.json()
+        refreshed_at = body.get("data_refreshed_at") or refreshed_at
         for row in body.get("data") or []:
             total_cents += Decimal(str((row.get("cost") or {}).get("amount") or "0"))
         next_page = body.get("next_page")
@@ -60,7 +64,7 @@ def _fetch_total_dollars(client: httpx.Client, key: str, start: date, end: date 
             break
         seen_pages.add(next_page)
         params["page"] = next_page
-    return float((total_cents / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+    return float((total_cents / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)), refreshed_at
 
 
 def refresh_anthropic_costs(today: date | None = None, client: httpx.Client | None = None) -> bool:
@@ -98,12 +102,12 @@ def refresh_anthropic_costs(today: date | None = None, client: httpx.Client | No
         if own_client:
             client.close()
     with get_db() as conn:
-        for month, amount in values.items():
+        for month, (amount, refreshed_at) in values.items():
             conn.execute(
-                "INSERT INTO operating_cost_usage (source, month, amount, fetched_at) "
-                "VALUES (?, ?, ?, CURRENT_TIMESTAMP) "
+                "INSERT INTO operating_cost_usage (source, month, amount, fetched_at, data_refreshed_at) "
+                "VALUES (?, ?, ?, CURRENT_TIMESTAMP, ?) "
                 "ON CONFLICT(source, month) DO UPDATE SET amount = excluded.amount, "
-                "fetched_at = excluded.fetched_at",
-                (SOURCE, month, amount),
+                "fetched_at = excluded.fetched_at, data_refreshed_at = excluded.data_refreshed_at",
+                (SOURCE, month, amount, refreshed_at),
             )
     return True

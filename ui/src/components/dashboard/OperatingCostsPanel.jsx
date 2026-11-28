@@ -62,11 +62,17 @@ function UsageTrend({ row, anthropic }) {
     );
   }
   if (row.cycle !== "usage") return null;
-  const { usage_this_month: now, usage_last_month: last } = row;
-  if (now == null && last == null) return <div style={note}>No history yet</div>;
+  const { usage_this_month: now, usage_last_month: last, figure_month: figureMonth } = row;
+  const stale = figureMonth && (
+    <div style={{ color: "var(--yellow)", fontWeight: 600 }}>
+      ⚠ {last != null ? "Last month's figure" : `Figure from ${figureMonth}`}: enter this month's amount (still counted in the total)
+    </div>
+  );
+  if (now == null && last == null) return <div style={note}>No history yet{stale}</div>;
   return (
     <div style={note}>
       Last month {last != null ? money(last) : "—"} · this month {now != null ? money(now) : "—"}
+      {stale}
     </div>
   );
 }

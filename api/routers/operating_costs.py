@@ -128,23 +128,37 @@ def compute_row(row: dict, today: date, usage: dict[str, float], plaid_items: in
             "display_amount": amount}
 
 
+def _add_months(anchor: date, months: int) -> date:
+    """The anchor's day in the month `months` later, clamped (Jan 31 + 1 month = Feb 28 or 29)."""
+    index = anchor.year * 12 + anchor.month - 1 + months
+    year, month = divmod(index, 12)
+    return date(year, month + 1, min(anchor.day, calendar.monthrange(year, month + 1)[1]))
+
+
 def next_renewal(row: dict, today: date) -> str | None:
-    """The row's next renewal date. A yearly row whose date has passed rolls forward by
-    whole years (a Feb 29 renewal falls on Feb 28 in non-leap years), until its end date."""
+    """The row's next renewal date, or None.
+
+    A date that has passed rolls forward from the original day: by whole years on a
+    yearly row (Feb 29 falls on Feb 28 in non-leap years) and by whole months on a
+    monthly row. One-time and usage rows have no recurring renewal, so a past date is
+    None. A renewal after the row's end date is None on every path.
+    """
     when = row["renewal_date"]
-    if not when or row["cycle"] != "yearly" or when >= today.isoformat():
-        return when
-    anchor = date.fromisoformat(when)
-    year = today.year
-    while True:
-        day = min(anchor.day, calendar.monthrange(year, anchor.month)[1])
-        candidate = date(year, anchor.month, day)
-        if candidate >= today:
-            break
-        year += 1
-    if row["end_date"] and candidate.isoformat() > row["end_date"]:
+    if not when:
         return None
-    return candidate.isoformat()
+    anchor = date.fromisoformat(when)
+    if anchor < today:
+        step = {"yearly": 12, "monthly": 1}.get(row["cycle"])
+        if step is None:
+            return None
+        count = ((today.year - anchor.year) * 12 + today.month - anchor.month) // step * step
+        candidate = _add_months(anchor, count)
+        if candidate < today:
+            candidate = _add_months(anchor, count + step)
+        anchor = candidate
+    if row["end_date"] and anchor.isoformat() > row["end_date"]:
+        return None
+    return anchor.isoformat()
 
 
 def upcoming_changes(rows: list[dict], today: date, days: int = UPCOMING_DAYS) -> list[dict]:
@@ -179,7 +193,7 @@ def build_summary(rows: list[dict], today: date, usage: dict[str, float], plaid_
     }
 
 
-def _seed_if_needed(conn, created_by: str, today: date) -> None:
+def _seed_if_needed(conn, today: date) -> None:
     if conn.execute("SELECT 1 FROM operating_costs_seeded WHERE scope = ?", (SEED_SCOPE,)).fetchone():
         return
     claimed = conn.execute(
@@ -188,9 +202,9 @@ def _seed_if_needed(conn, created_by: str, today: date) -> None:
     if not claimed:
         return
     conn.executemany(
-        "INSERT INTO operating_costs (created_by, service, project, category, amount, cycle, "
-        "start_date, end_date, source, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [(created_by, s, p, c, a, cy, today.isoformat(), end, src, notes)
+        "INSERT INTO operating_costs (service, project, category, amount, cycle, "
+        "start_date, end_date, source, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        [(s, p, c, a, cy, today.isoformat(), end, src, notes)
          for s, p, c, a, cy, src, notes, end in SEED_ROWS],
     )
 
@@ -207,11 +221,11 @@ def _iso(value: date | None) -> str | None:
 
 
 def _as_datetime(value) -> datetime | None:
-    """A DATETIME column comes back as a datetime in production and as text in tests."""
+    """Parse a stored timestamp. A DATETIME column comes back as text, because sqlite's
+    default converters (PARSE_DECLTYPES) only cover DATE and TIMESTAMP. Naive means UTC."""
     if value is None:
         return None
-    if not isinstance(value, datetime):
-        value = datetime.fromisoformat(str(value).replace(" ", "T"))
+    value = datetime.fromisoformat(str(value).replace(" ", "T").replace("Z", "+00:00"))
     return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
 
 
@@ -232,16 +246,25 @@ def _record_row_usage(conn, cost_id: int, cycle: str, amount: float | None, toda
 
 
 def anthropic_status(usage: dict[str, float], fetched_at: datetime | None, configured: bool,
-                     now: datetime) -> dict:
+                     now: datetime, refreshed_at: datetime | None = None) -> dict:
     """The Anthropic feed's numbers for the panel: this and last month, a projection
-    of this month from the days elapsed, whether it runs well above last month, and
-    whether the feed looks broken (key set but no data this month, or data over 2 days old)."""
+    of this month, whether it runs well above last month, and whether the feed looks
+    broken (key set but no successful pull in 2 days).
+
+    The projection divides the month so far by the days the data covers: up to the API's
+    data_refreshed_at, or, when it gave none, up to the last pull minus its 24 hour lag.
+    At least 1 day, so the first hours of a month don't blow it up.
+    """
     today = now.date()
     this_month = usage.get(month_key(today))
     last_month = usage.get(month_key(today.replace(day=1) - timedelta(days=1)))
     projected = None
     if this_month is not None:
-        projected = round(this_month / today.day * calendar.monthrange(today.year, today.month)[1], 2)
+        days_in_month = calendar.monthrange(today.year, today.month)[1]
+        covered_to = refreshed_at or (fetched_at - timedelta(hours=24) if fetched_at else now)
+        month_start = datetime(today.year, today.month, 1, tzinfo=timezone.utc)
+        elapsed = min(max((covered_to - month_start).total_seconds() / 86400, 1), days_in_month)
+        projected = round(this_month / elapsed * days_in_month, 2)
     return {
         "configured": configured,
         "this_month": this_month,
@@ -249,22 +272,21 @@ def anthropic_status(usage: dict[str, float], fetched_at: datetime | None, confi
         "projected": projected,
         "spike": bool(projected is not None and last_month and projected >= last_month * SPIKE_RATIO),
         "fetched_at": fetched_at.isoformat() if fetched_at else None,
-        "stale": configured and (this_month is None or fetched_at is None
-                                 or now - fetched_at > STALE_AFTER),
+        "stale": configured and (fetched_at is None or now - fetched_at > STALE_AFTER),
     }
 
 
 @router.get("")
-async def list_costs(user: str = Depends(admin_required)):
+async def list_costs(_user: str = Depends(admin_required)):
     now = datetime.now(timezone.utc)
     today = now.date()
     with get_db() as conn:
-        _seed_if_needed(conn, user, today)
+        _seed_if_needed(conn, today)
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM operating_costs ORDER BY project, service, id"
         ).fetchall()]
         usage_rows = conn.execute(
-            "SELECT source, month, amount, fetched_at FROM operating_cost_usage "
+            "SELECT source, month, amount, fetched_at, data_refreshed_at FROM operating_cost_usage "
             "WHERE source = ? OR source LIKE 'row:%'", (ANTHROPIC_SOURCE,),
         ).fetchall()
         # plaid_items has no owner column: the household shares its connections. Plaid
@@ -281,8 +303,14 @@ async def list_costs(user: str = Depends(admin_required)):
         if row["cycle"] == "usage" and row["source"] != "auto_anthropic":
             row["usage_this_month"] = history.get((f"row:{row['id']}", this_key))
             row["usage_last_month"] = history.get((f"row:{row['id']}", last_key))
+            # No entry for this month yet: the amount is still the figure from an earlier month.
+            earlier = [m for (src, m) in history if src == f"row:{row['id']}" and m < this_key]
+            row["figure_month"] = (max(earlier) if earlier and row["usage_this_month"] is None
+                                   and row["amount"] is not None else None)
     fetched = [t for t in (_as_datetime(r["fetched_at"]) for r in feed) if t]
-    summary["anthropic"] = anthropic_status(usage, max(fetched) if fetched else None, configured, now)
+    this_feed = next((r for r in feed if r["month"] == this_key), None)
+    refreshed = _as_datetime(this_feed["data_refreshed_at"]) if this_feed else None
+    summary["anthropic"] = anthropic_status(usage, max(fetched) if fetched else None, configured, now, refreshed)
     summary["plaid"] = {
         "items": plaid_count,
         "per_item_price": next((r["amount"] for r in rows if r["source"] == "estimate_plaid"), None),
@@ -291,13 +319,13 @@ async def list_costs(user: str = Depends(admin_required)):
 
 
 @router.post("")
-async def create_cost(req: CostCreate, user: str = Depends(admin_required)):
+async def create_cost(req: CostCreate, _user: str = Depends(admin_required)):
     today = datetime.now(timezone.utc).date()
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO operating_costs (created_by, service, project, category, amount, cycle, "
-            "start_date, end_date, renewal_date, source, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (user, req.service.strip(), req.project.strip(), req.category, req.amount, req.cycle,
+            "INSERT INTO operating_costs (service, project, category, amount, cycle, "
+            "start_date, end_date, renewal_date, source, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (req.service.strip(), req.project.strip(), req.category, req.amount, req.cycle,
              _iso(req.start_date or today), _iso(req.end_date), _iso(req.renewal_date), req.source, req.notes),
         )
         _record_row_usage(conn, cur.lastrowid, req.cycle, req.amount, today)
@@ -305,7 +333,7 @@ async def create_cost(req: CostCreate, user: str = Depends(admin_required)):
 
 
 @router.patch("/{cost_id}")
-async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(admin_required)):
+async def update_cost(cost_id: int, req: CostUpdate, _user: str = Depends(admin_required)):
     changes = {k: getattr(req, k) for k in req.model_fields_set}
     for required in ("service", "project", "category", "cycle", "source", "start_date"):
         if required in changes and changes[required] is None:
@@ -337,7 +365,7 @@ async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(admin_r
 
 
 @router.delete("/{cost_id}")
-async def delete_cost(cost_id: int, user: str = Depends(admin_required)):
+async def delete_cost(cost_id: int, _user: str = Depends(admin_required)):
     with get_db() as conn:
         _load_cost(conn, cost_id)
         conn.execute("DELETE FROM operating_costs WHERE id = ?", (cost_id,))

@@ -123,7 +123,7 @@ class TestUpcoming:
         rows = [
             _row(id=1, service="today", renewal_date="2026-11-28"),
             _row(id=2, service="edge", end_date="2026-12-28"),
-            _row(id=3, service="past", renewal_date="2026-11-27"),
+            _row(id=3, service="past", cycle="one_time", renewal_date="2026-11-27"),
             _row(id=4, service="late", renewal_date="2026-12-29"),
         ]
         got = upcoming_changes(rows, TODAY)
@@ -312,8 +312,31 @@ class TestUpcomingStartsAndRenewals:
         assert next_renewal(_row(cycle="yearly", renewal_date="2026-11-28"), TODAY) == "2026-11-28"
         assert next_renewal(_row(cycle="yearly", renewal_date="2027-03-01"), TODAY) == "2027-03-01"
 
-    def test_monthly_rows_do_not_roll_forward(self):
-        assert next_renewal(_row(cycle="monthly", renewal_date="2025-01-01"), TODAY) == "2025-01-01"
+    def test_monthly_renewal_in_the_past_rolls_forward_by_whole_months(self):
+        row = _row(cycle="monthly", renewal_date="2026-09-15")
+        assert next_renewal(row, TODAY) == "2026-12-15"
+        assert next_renewal(row, date(2026, 12, 15)) == "2026-12-15"
+        assert [i["date"] for i in upcoming_changes([row], TODAY)] == ["2026-12-15"]
+
+    def test_monthly_roll_clamps_the_day_in_short_months(self):
+        row = _row(cycle="monthly", renewal_date="2026-01-31")
+        assert next_renewal(row, date(2026, 2, 1)) == "2026-02-28"
+        assert next_renewal(row, date(2026, 3, 1)) == "2026-03-31"
+        assert next_renewal(row, date(2028, 1, 31)) == "2028-01-31"
+        assert next_renewal(_row(cycle="monthly", renewal_date="2026-01-31"), date(2028, 2, 1)) == "2028-02-29"
+
+    def test_one_time_and_usage_rows_have_no_past_renewal(self):
+        for cycle in ("one_time", "usage"):
+            assert next_renewal(_row(cycle=cycle, renewal_date="2026-01-01"), TODAY) is None
+        assert next_renewal(_row(cycle="one_time", renewal_date="2026-12-01"), TODAY) == "2026-12-01"
+
+    def test_an_ended_row_never_lists_a_renewal(self):
+        ended = _row(cycle="monthly", renewal_date="2026-12-01", end_date="2026-11-01")
+        assert next_renewal(ended, TODAY) is None
+        assert upcoming_changes([ended], TODAY) == []
+        future = _row(cycle="yearly", renewal_date="2026-12-20", end_date="2026-12-10")
+        assert next_renewal(future, TODAY) is None
+        assert [i["kind"] for i in upcoming_changes([future], TODAY)] == ["ends"]
 
     def test_feb_29_renewal_falls_on_feb_28_in_non_leap_years(self):
         row = _row(cycle="yearly", renewal_date="2024-02-29")
@@ -352,21 +375,49 @@ class TestSourceRules:
 
 
 class TestAnthropicStatus:
-    NOW = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+    NOW = datetime(2026, 11, 16, 12, 0, tzinfo=timezone.utc)
+    DAY_15 = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)   # data covers 15 days of the month
 
-    def test_projection_scales_month_to_date_by_days_elapsed(self):
-        got = anthropic_status({"2026-11": 15.0, "2026-10": 20.0}, self.NOW - timedelta(hours=3), True, self.NOW)
+    def test_projection_scales_month_to_date_by_days_the_data_covers(self):
+        got = anthropic_status({"2026-11": 15.0, "2026-10": 20.0}, self.NOW - timedelta(hours=3), True,
+                               self.NOW, refreshed_at=self.DAY_15)
         assert got["projected"] == 30.0          # 15 / 15 days x 30 days
         assert got["spike"] is True              # 30 >= 20 x 1.25
         assert got["stale"] is False
 
-    def test_no_spike_below_the_threshold_or_without_last_month(self):
-        assert anthropic_status({"2026-11": 15.0, "2026-10": 25.0}, self.NOW, True, self.NOW)["spike"] is False
-        assert anthropic_status({"2026-11": 15.0}, self.NOW, True, self.NOW)["spike"] is False
+    def test_projection_uses_the_refresh_time_not_todays_date(self):
+        # Today is the 16th, but the data only covers the first 10 days.
+        refreshed = datetime(2026, 11, 11, 0, 0, tzinfo=timezone.utc)
+        got = anthropic_status({"2026-11": 10.0}, self.NOW, True, self.NOW, refreshed_at=refreshed)
+        assert got["projected"] == 30.0
 
-    def test_stale_when_key_set_but_no_data_this_month(self):
-        got = anthropic_status({"2026-10": 5.0}, self.NOW, True, self.NOW)
+    def test_projection_without_a_refresh_time_subtracts_a_day_from_the_pull(self):
+        fetched = datetime(2026, 11, 16, 0, 0, tzinfo=timezone.utc)   # data covers up to Nov 15 00:00
+        got = anthropic_status({"2026-11": 14.0}, fetched, True, self.NOW)
+        assert got["projected"] == 30.0          # 14 / 14 days x 30
+
+    def test_projection_covers_at_least_one_day(self):
+        now = datetime(2026, 11, 1, 6, 0, tzinfo=timezone.utc)
+        refreshed = datetime(2026, 11, 1, 2, 0, tzinfo=timezone.utc)
+        assert anthropic_status({"2026-11": 1.0}, now, True, now, refreshed_at=refreshed)["projected"] == 30.0
+
+    def test_no_spike_below_the_threshold_or_without_last_month(self):
+        args = (self.NOW, True, self.NOW)
+        assert anthropic_status({"2026-11": 15.0, "2026-10": 25.0}, *args, refreshed_at=self.DAY_15)["spike"] is False
+        assert anthropic_status({"2026-11": 15.0}, *args, refreshed_at=self.DAY_15)["spike"] is False
+
+    def test_stale_when_the_last_pull_is_over_two_days_old_even_with_data(self):
+        got = anthropic_status({"2026-10": 5.0}, self.NOW - timedelta(days=3), True, self.NOW)
         assert got["stale"] is True and got["this_month"] is None and got["projected"] is None
+
+    def test_a_missing_current_month_row_is_not_stale_after_a_recent_pull(self):
+        # The 1st, before the 05:30 UTC job: only last month's row exists, pulled yesterday.
+        now = datetime(2026, 12, 1, 3, 0, tzinfo=timezone.utc)
+        got = anthropic_status({"2026-11": 5.0}, now - timedelta(hours=22), True, now)
+        assert got["stale"] is False and got["this_month"] is None
+
+    def test_never_pulled_is_stale_when_configured(self):
+        assert anthropic_status({}, None, True, self.NOW)["stale"] is True
 
     def test_stale_when_last_pull_is_over_two_days_old(self):
         assert anthropic_status({"2026-11": 1.0}, self.NOW - timedelta(days=3), True, self.NOW)["stale"] is True
@@ -435,3 +486,23 @@ def test_a_second_get_does_not_reseed(client, auth_headers):
     client.get("/api/operating-costs", headers=auth_headers)
     with _test_get_db() as conn:
         assert conn.execute("SELECT COUNT(*) AS n FROM operating_costs").fetchone()["n"] == len(SEED_ROWS)
+
+
+class TestFigureFromEarlierMonth:
+    def test_unchanged_usage_row_is_marked_once_the_month_changes(self, client, auth_headers):
+        now = datetime.now(timezone.utc)
+        cid = client.post("/api/operating-costs", headers=auth_headers,
+                          json=_body(cycle="usage", amount=3)).json()["id"]
+        last = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+        with _test_get_db() as conn:     # make the only entry belong to last month
+            conn.execute("UPDATE operating_cost_usage SET month = ? WHERE source = ?", (last, f"row:{cid}"))
+            conn.commit()
+        row = next(r for r in client.get("/api/operating-costs", headers=auth_headers).json()["rows"] if r["id"] == cid)
+        assert row["figure_month"] == last
+        assert row["status"] == "active" and row["monthly_amount"] == 3     # still counts in the total
+
+    def test_row_updated_this_month_is_not_marked(self, client, auth_headers):
+        cid = client.post("/api/operating-costs", headers=auth_headers,
+                          json=_body(cycle="usage", amount=3)).json()["id"]
+        row = next(r for r in client.get("/api/operating-costs", headers=auth_headers).json()["rows"] if r["id"] == cid)
+        assert row["figure_month"] is None

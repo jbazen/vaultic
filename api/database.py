@@ -172,7 +172,6 @@ CREATE TABLE IF NOT EXISTS plaid_investment_transactions (
 -- per-connected-institution price.
 CREATE TABLE IF NOT EXISTS operating_costs (
     id            INTEGER PRIMARY KEY,
-    created_by    TEXT,
     service       TEXT NOT NULL,
     project       TEXT NOT NULL,
     category      TEXT NOT NULL,
@@ -199,6 +198,7 @@ CREATE TABLE IF NOT EXISTS operating_cost_usage (
     month       TEXT NOT NULL,
     amount      REAL NOT NULL,
     fetched_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    data_refreshed_at TEXT,   -- the API's own "data complete up to" time, when it gave one
     PRIMARY KEY (source, month)
 );
 """

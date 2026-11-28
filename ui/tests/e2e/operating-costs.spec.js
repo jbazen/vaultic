@@ -169,6 +169,17 @@ test.describe("Operating costs panel", () => {
     await expect(panel.getByRole("row", { name: /Fresh usage/ })).toContainText("No history yet");
   });
 
+  test("a usage amount not updated this month is marked as last month's figure", async ({ page }) => {
+    await mockAllAPIs(page);
+    await mockCosts(page, [
+      row(1, { service: "Old figure", cycle: "usage", usage_this_month: null, usage_last_month: 2, figure_month: "2026-10" }),
+    ]);
+    await loginOnly(page);
+    const line = page.locator("#operating-costs").getByRole("row", { name: /Old figure/ });
+    await expect(line).toContainText("Last month's figure: enter this month's amount");
+    await expect(page.getByTestId("oc-total")).toHaveText("$10.00");
+  });
+
   test("upcoming lists a start date and a yearly renewal rolls forward", async ({ page }) => {
     await mockAllAPIs(page);
     await mockCosts(page, [row(1, { service: "Domain", cycle: "yearly", renewal_date: "2025-12-05", next_renewal: "2026-12-05" })], {
