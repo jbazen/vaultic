@@ -632,6 +632,10 @@ PLAID_ENV=sandbox        # sandbox | production
 # ── AI (PDF statement import) ─────────────────────────────────────────────────
 ANTHROPIC_API_KEY=sk-ant-...
 
+# ── Operating costs panel ─────────────────────────────────────────────────────
+ANTHROPIC_ADMIN_API_KEY=
+# Admin key from the Claude Console (needs a Console organization); powers the Anthropic feed
+
 # ── News feed ─────────────────────────────────────────────────────────────────
 TAVILY_API_KEY=tvly-...
 # Free tier: 1,000 searches/month. Sign up at app.tavily.com
