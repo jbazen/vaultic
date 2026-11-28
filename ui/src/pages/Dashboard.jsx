@@ -19,6 +19,7 @@ import InsperitySyncModal from "../components/dashboard/InsperitySyncModal.jsx";
 import I360SummarySection from "../components/dashboard/I360SummarySection.jsx";
 import LinkedPortfolioSection from "../components/dashboard/LinkedPortfolioSection.jsx";
 import MarketSummaryCard from "../components/dashboard/MarketSummaryCard.jsx";
+import OperatingCostsPanel from "../components/dashboard/OperatingCostsPanel.jsx";
 
 // ── Main Dashboard ────────────────────────────────────────────────────────────
 
@@ -270,6 +271,9 @@ export default function Dashboard() {
       {/* ── Accounts: full-width list; every block (institution + manual section) draggable ── */}
       <AccountsSection accounts={accounts} manualEntries={manualEntries} plaidItems={plaidItems}
         savedOrder={savedOrder} i360LastSync={i360LastSync} onChanged={loadAccounts} />
+
+      {/* ── What the projects cost to run each month (#183) ── */}
+      <OperatingCostsPanel />
 
       {hasParker && <I360SyncModal open={i360Open} onClose={() => setI360Open(false)} onSynced={loadAll} />}
       <InsperitySyncModal open={insperityOpen} onClose={() => setInsperityOpen(false)} onSynced={loadAll} />

@@ -534,6 +534,33 @@ export async function deleteManualEntry(id) {
   return res.json();
 }
 
+// --- Operating costs (#183) ---
+export async function getOperatingCosts() {
+  const res = await apiFetch("/api/operating-costs");
+  return res.json();
+}
+
+export async function addOperatingCost(cost) {
+  const res = await apiFetch("/api/operating-costs", {
+    method: "POST",
+    body: JSON.stringify(cost),
+  });
+  return res.json();
+}
+
+export async function updateOperatingCost(id, cost) {
+  const res = await apiFetch(`/api/operating-costs/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify(cost),
+  });
+  return res.json();
+}
+
+export async function deleteOperatingCost(id) {
+  const res = await apiFetch(`/api/operating-costs/${id}`, { method: "DELETE" });
+  return res.json();
+}
+
 // Fetches balance history for a PDF-imported manual entry from manual_entry_snapshots.
 // Returns [{snapped_at, current}] in ascending date order — same shape as
 // getBalanceHistory() so BalanceChart renders both Plaid and PDF accounts identically.
