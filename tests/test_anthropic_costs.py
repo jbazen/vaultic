@@ -133,3 +133,23 @@ def test_the_apis_data_refreshed_at_is_stored_with_the_month():
         stored = {r["month"]: r["data_refreshed_at"] for r in conn.execute(
             "SELECT month, data_refreshed_at FROM operating_cost_usage")}
     assert stored["2026-11"] == "2026-11-28T09:15:00Z"
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("2026-11-28T09:15:00.123456+02:00", "2026-11-28T07:15:00Z"),
+    ("2026-11-28T09:15:00", "2026-11-28T09:15:00Z"),
+    ("not a time", None),
+    (12345, None),
+    ("", None),
+])
+def test_data_refreshed_at_is_normalized_or_dropped_without_failing_the_pull(raw, expected):
+    def handler(request):
+        return httpx.Response(200, json={"data": [_row("100.000000")], "has_more": False,
+                                         "data_refreshed_at": raw})
+
+    assert anthropic_costs.refresh_anthropic_costs(TODAY, _client(handler)) is True
+    with _test_get_db() as conn:
+        stored = {r["month"]: r["data_refreshed_at"] for r in conn.execute(
+            "SELECT month, data_refreshed_at FROM operating_cost_usage")}
+    assert stored["2026-11"] == expected
+    assert _stored()["2026-11"] == 1.0

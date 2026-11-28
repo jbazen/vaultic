@@ -6,7 +6,7 @@ dollars per calendar month in operating_cost_usage. With no key the job does not
 """
 import logging
 import os
-from datetime import date
+from datetime import date, datetime, timezone
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 
 import httpx
@@ -41,6 +41,20 @@ def _previous_month_start(d: date) -> date:
             else first.replace(month=first.month - 1))
 
 
+def _normalize_refreshed_at(value: object) -> str | None:
+    """The API's data_refreshed_at as UTC 'YYYY-MM-DDTHH:MM:SSZ', or None when it is
+    missing or can't be parsed, so a bad value never reaches the panel's GET."""
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def _fetch_total_dollars(client: httpx.Client, key: str, start: date,
                          end: date | None) -> tuple[float, str | None]:
     """Sum the cost rows of one date range, following pages, and return it with the API's
@@ -56,7 +70,7 @@ def _fetch_total_dollars(client: httpx.Client, key: str, start: date,
         resp = client.get(COST_URL, headers=headers, params=params, timeout=30)
         resp.raise_for_status()
         body = resp.json()
-        refreshed_at = body.get("data_refreshed_at") or refreshed_at
+        refreshed_at = _normalize_refreshed_at(body.get("data_refreshed_at")) or refreshed_at
         for row in body.get("data") or []:
             total_cents += Decimal(str((row.get("cost") or {}).get("amount") or "0"))
         next_page = body.get("next_page")
