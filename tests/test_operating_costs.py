@@ -1,4 +1,4 @@
-"""Operating costs (#183): roll-up, seeding, CRUD, per-user isolation, feeds."""
+"""Operating costs (#183): roll-up, seeding, CRUD, the shared household list, feeds."""
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -208,22 +208,36 @@ class TestCrud:
         assert client.delete("/api/operating-costs/999999", headers=auth_headers).status_code == 404
 
 
-class TestIsolation:
-    def test_other_users_row_is_404_and_untouched(self, client, auth_headers):
+class TestSharedHouseholdList:
+    def test_two_admins_see_and_edit_the_same_list(self, client, auth_headers):
         cid = client.post("/api/operating-costs", headers=auth_headers, json=_body()).json()["id"]
         other = _other_headers()
-        assert client.patch(f"/api/operating-costs/{cid}", headers=other, json={"amount": 1}).status_code == 404
-        assert client.delete(f"/api/operating-costs/{cid}", headers=other).status_code == 404
+        seen = client.get("/api/operating-costs", headers=other).json()["rows"]
+        assert next(r for r in seen if r["id"] == cid)["amount"] == 5
+        assert client.patch(f"/api/operating-costs/{cid}", headers=other, json={"amount": 8}).json()["ok"]
         mine = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
-        assert next(r for r in mine if r["id"] == cid)["amount"] == 5
+        assert next(r for r in mine if r["id"] == cid)["amount"] == 8
+        assert client.delete(f"/api/operating-costs/{cid}", headers=other).json()["ok"]
+        mine = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        assert cid not in {r["id"] for r in mine}
 
-    def test_each_user_gets_their_own_seed(self, client, auth_headers):
+    def test_seeded_once_for_the_household_not_once_per_user(self, client, auth_headers):
         client.get("/api/operating-costs", headers=auth_headers)
         other = client.get("/api/operating-costs", headers=_other_headers()).json()["rows"]
         assert len(other) == len(SEED_ROWS)
         with _test_get_db() as conn:
-            n = conn.execute("SELECT COUNT(DISTINCT username) AS n FROM operating_costs").fetchone()["n"]
-        assert n == 2
+            assert conn.execute("SELECT COUNT(*) AS n FROM operating_costs").fetchone()["n"] == len(SEED_ROWS)
+            assert conn.execute("SELECT COUNT(*) AS n FROM operating_costs_seeded").fetchone()["n"] == 1
+
+    def test_a_row_deleted_by_one_admin_does_not_return_for_the_other(self, client, auth_headers):
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        client.delete(f"/api/operating-costs/{rows[0]['id']}", headers=auth_headers)
+        other = client.get("/api/operating-costs", headers=_other_headers()).json()["rows"]
+        assert len(other) == len(SEED_ROWS) - 1
+
+    def test_missing_row_is_404_for_everyone(self, client):
+        other = _other_headers()
+        assert client.patch("/api/operating-costs/999999", headers=other, json={"amount": 1}).status_code == 404
 
 
 class TestFeeds:

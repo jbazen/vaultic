@@ -167,12 +167,12 @@ CREATE TABLE IF NOT EXISTS plaid_investment_transactions (
     created_at                DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
--- Monthly operating costs of Jason's projects (#183). amount NULL = unknown,
+-- Monthly operating costs of the household's projects (#183), one shared list. amount NULL = unknown,
 -- shown as "needs your amount". For source estimate_plaid the amount is the
 -- per-connected-institution price.
 CREATE TABLE IF NOT EXISTS operating_costs (
     id            INTEGER PRIMARY KEY,
-    username      TEXT NOT NULL,
+    created_by    TEXT,
     service       TEXT NOT NULL,
     project       TEXT NOT NULL,
     category      TEXT NOT NULL,
@@ -187,9 +187,9 @@ CREATE TABLE IF NOT EXISTS operating_costs (
     updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 
--- One row per user once their seed rows exist, so a deleted seed row never returns.
+-- One row ('household') once the seed rows exist, so a deleted seed row never returns.
 CREATE TABLE IF NOT EXISTS operating_costs_seeded (
-    username   TEXT PRIMARY KEY,
+    scope      TEXT PRIMARY KEY,
     seeded_at  DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 

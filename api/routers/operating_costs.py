@@ -1,4 +1,7 @@
-"""Operating costs: what the owner pays each month to run his projects (#183)."""
+"""Operating costs: what the household pays each month to run its projects (#183).
+
+One shared list for every admin user; the rows are seeded once for the household.
+"""
 import calendar
 from datetime import date, datetime, timedelta, timezone
 from typing import Literal
@@ -19,6 +22,7 @@ HandSource = Literal["manual", "estimate"]
 AUTO_SOURCES = ("auto_anthropic", "estimate_plaid")
 
 UPCOMING_DAYS = 30
+SEED_SCOPE = "household"
 STALE_AFTER = timedelta(days=2)
 SPIKE_RATIO = 1.25
 
@@ -175,26 +179,24 @@ def build_summary(rows: list[dict], today: date, usage: dict[str, float], plaid_
     }
 
 
-def _seed_if_needed(conn, username: str, today: date) -> None:
-    if conn.execute("SELECT 1 FROM operating_costs_seeded WHERE username = ?", (username,)).fetchone():
+def _seed_if_needed(conn, created_by: str, today: date) -> None:
+    if conn.execute("SELECT 1 FROM operating_costs_seeded WHERE scope = ?", (SEED_SCOPE,)).fetchone():
         return
     claimed = conn.execute(
-        "INSERT OR IGNORE INTO operating_costs_seeded (username) VALUES (?)", (username,)
+        "INSERT OR IGNORE INTO operating_costs_seeded (scope) VALUES (?)", (SEED_SCOPE,)
     ).rowcount
     if not claimed:
         return
     conn.executemany(
-        "INSERT INTO operating_costs (username, service, project, category, amount, cycle, "
+        "INSERT INTO operating_costs (created_by, service, project, category, amount, cycle, "
         "start_date, end_date, source, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        [(username, s, p, c, a, cy, today.isoformat(), end, src, notes)
+        [(created_by, s, p, c, a, cy, today.isoformat(), end, src, notes)
          for s, p, c, a, cy, src, notes, end in SEED_ROWS],
     )
 
 
-def _load_owned(conn, cost_id: int, username: str) -> dict:
-    row = conn.execute(
-        "SELECT * FROM operating_costs WHERE id = ? AND username = ?", (cost_id, username)
-    ).fetchone()
+def _load_cost(conn, cost_id: int) -> dict:
+    row = conn.execute("SELECT * FROM operating_costs WHERE id = ?", (cost_id,)).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Cost not found")
     return dict(row)
@@ -259,7 +261,7 @@ async def list_costs(user: str = Depends(admin_required)):
     with get_db() as conn:
         _seed_if_needed(conn, user, today)
         rows = [dict(r) for r in conn.execute(
-            "SELECT * FROM operating_costs WHERE username = ? ORDER BY project, service, id", (user,)
+            "SELECT * FROM operating_costs ORDER BY project, service, id"
         ).fetchall()]
         usage_rows = conn.execute(
             "SELECT source, month, amount, fetched_at FROM operating_cost_usage "
@@ -293,7 +295,7 @@ async def create_cost(req: CostCreate, user: str = Depends(admin_required)):
     today = datetime.now(timezone.utc).date()
     with get_db() as conn:
         cur = conn.execute(
-            "INSERT INTO operating_costs (username, service, project, category, amount, cycle, "
+            "INSERT INTO operating_costs (created_by, service, project, category, amount, cycle, "
             "start_date, end_date, renewal_date, source, notes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (user, req.service.strip(), req.project.strip(), req.category, req.amount, req.cycle,
              _iso(req.start_date or today), _iso(req.end_date), _iso(req.renewal_date), req.source, req.notes),
@@ -315,7 +317,7 @@ async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(admin_r
         if field in changes:
             changes[field] = changes[field].strip()
     with get_db() as conn:
-        current = _load_owned(conn, cost_id, user)
+        current = _load_cost(conn, cost_id)
         new_source = changes.get("source", current["source"])
         if new_source != current["source"] and (new_source in AUTO_SOURCES or current["source"] in AUTO_SOURCES):
             raise HTTPException(status_code=422, detail="The source of this row cannot be changed")
@@ -324,8 +326,8 @@ async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(admin_r
             sets = ", ".join(f"{col} = ?" for col in changes)
             conn.execute(
                 f"UPDATE operating_costs SET {sets}, updated_at = CURRENT_TIMESTAMP "
-                "WHERE id = ? AND username = ?",
-                (*changes.values(), cost_id, user),
+                "WHERE id = ?",
+                (*changes.values(), cost_id),
             )
             if current["source"] not in AUTO_SOURCES and ("amount" in changes or "cycle" in changes):
                 _record_row_usage(conn, cost_id, changes.get("cycle", current["cycle"]),
@@ -337,7 +339,7 @@ async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(admin_r
 @router.delete("/{cost_id}")
 async def delete_cost(cost_id: int, user: str = Depends(admin_required)):
     with get_db() as conn:
-        _load_owned(conn, cost_id, user)
-        conn.execute("DELETE FROM operating_costs WHERE id = ? AND username = ?", (cost_id, user))
+        _load_cost(conn, cost_id)
+        conn.execute("DELETE FROM operating_costs WHERE id = ?", (cost_id,))
         conn.execute("DELETE FROM operating_cost_usage WHERE source = ?", (f"row:{cost_id}",))
     return {"ok": True, "id": cost_id}
