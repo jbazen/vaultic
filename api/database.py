@@ -166,6 +166,41 @@ CREATE TABLE IF NOT EXISTS plaid_investment_transactions (
     iso_currency_code         TEXT DEFAULT 'USD',
     created_at                DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+
+-- Monthly operating costs of the household's projects (#183), one shared list. amount NULL = unknown,
+-- shown as "needs your amount". For source estimate_plaid the amount is the
+-- per-connected-institution price.
+CREATE TABLE IF NOT EXISTS operating_costs (
+    id            INTEGER PRIMARY KEY,
+    service       TEXT NOT NULL,
+    project       TEXT NOT NULL,
+    category      TEXT NOT NULL,
+    amount        REAL,
+    cycle         TEXT NOT NULL,
+    start_date    TEXT NOT NULL,
+    end_date      TEXT,
+    renewal_date  TEXT,
+    source        TEXT NOT NULL DEFAULT 'manual',
+    notes         TEXT,
+    created_at    DATETIME DEFAULT CURRENT_TIMESTAMP,
+    updated_at    DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- One row ('household') once the seed rows exist, so a deleted seed row never returns.
+CREATE TABLE IF NOT EXISTS operating_costs_seeded (
+    scope      TEXT PRIMARY KEY,
+    seeded_at  DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Anthropic cost feed: dollars spent per calendar month ('YYYY-MM').
+CREATE TABLE IF NOT EXISTS operating_cost_usage (
+    source      TEXT NOT NULL,
+    month       TEXT NOT NULL,
+    amount      REAL NOT NULL,
+    fetched_at  DATETIME DEFAULT CURRENT_TIMESTAMP,
+    data_refreshed_at TEXT,   -- the API's own "data complete up to" time, when it gave one
+    PRIMARY KEY (source, month)
+);
 """
 
 # Run these migrations on existing databases to add new columns
