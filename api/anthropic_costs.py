@@ -86,8 +86,12 @@ def refresh_anthropic_costs(today: date | None = None, client: httpx.Client | No
             month_key(this_start): _fetch_total_dollars(client, key, this_start, None),
             month_key(last_start): _fetch_total_dollars(client, key, last_start, this_start),
         }
+    except httpx.HTTPStatusError as exc:
+        # Only the status code: the exception text carries the request URL.
+        logger.warning("Anthropic cost feed failed with HTTP %s; keeping the previous numbers",
+                       exc.response.status_code)
+        return False
     except (httpx.HTTPError, ValueError, InvalidOperation, AttributeError):
-        # Generic message only: the exception text can carry the request URL and headers.
         logger.warning("Anthropic cost feed failed; keeping the previous numbers")
         return False
     finally:

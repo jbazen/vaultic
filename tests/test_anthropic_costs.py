@@ -72,7 +72,7 @@ def test_a_repeated_cursor_stops_paging():
         return httpx.Response(200, json={"data": [_row("100.000000")], "has_more": True, "next_page": "same"})
 
     anthropic_costs.refresh_anthropic_costs(TODAY, _client(handler))
-    assert len(calls) <= 6  # two months, each stops after the cursor repeats
+    assert len(calls) == 4  # per month: the first page, then the repeated cursor stops it
 
 
 def test_january_uses_december_of_the_previous_year():
@@ -110,6 +110,7 @@ def test_http_error_keeps_old_numbers_and_never_logs_the_key(caplog):
     assert ok is False
     assert _stored() == {"2026-11": 5.0}
     assert "sk-ant-admin" not in caplog.text
+    assert "HTTP 401" in caplog.text
 
 
 def test_network_error_and_bad_payload_are_swallowed():

@@ -1,10 +1,12 @@
 """Operating costs (#183): roll-up, seeding, CRUD, per-user isolation, feeds."""
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
 from api.auth import create_token
-from api.routers.operating_costs import SEED_ROWS, build_summary, compute_row, upcoming_changes
+from api.routers.operating_costs import (
+    SEED_ROWS, anthropic_status, build_summary, compute_row, next_renewal, upcoming_changes,
+)
 from tests.conftest import _test_get_db
 
 TODAY = date(2026, 11, 28)
@@ -34,9 +36,10 @@ def _summary(rows, usage=None, plaid=0, configured=False):
     return build_summary(rows, TODAY, usage or {}, plaid, configured)
 
 
-def _other_headers():
+def _other_headers(admin=True):
     with _test_get_db() as conn:
-        conn.execute("INSERT INTO users (username, password_hash, is_active) VALUES ('zzoc_other', 'x', 1)")
+        conn.execute("INSERT INTO users (username, password_hash, is_active, is_admin) VALUES ('zzoc_other', 'x', 1, ?)",
+                     (1 if admin else 0,))
         conn.commit()
     return {"Authorization": f"Bearer {create_token('zzoc_other')}"}
 
@@ -224,7 +227,7 @@ class TestIsolation:
 
 
 class TestFeeds:
-    def test_plaid_estimate_counts_only_items_without_errors(self, client, auth_headers):
+    def test_plaid_estimate_counts_every_item_including_ones_in_error(self, client, auth_headers):
         with _test_get_db() as conn:
             conn.execute("INSERT INTO plaid_items (item_id, access_token_enc) VALUES ('ZZOC_1', 'x')")
             conn.execute("INSERT INTO plaid_items (item_id, access_token_enc) VALUES ('ZZOC_2', 'x')")
@@ -234,8 +237,8 @@ class TestFeeds:
         plaid = next(r for r in rows if r["source"] == "estimate_plaid")
         client.patch(f"/api/operating-costs/{plaid['id']}", headers=auth_headers, json={"amount": 3})
         data = client.get("/api/operating-costs", headers=auth_headers).json()
-        assert data["plaid"] == {"active_items": 2, "per_item_price": 3.0}
-        assert next(r for r in data["rows"] if r["id"] == plaid["id"])["monthly_amount"] == 6.0
+        assert data["plaid"] == {"items": 3, "per_item_price": 3.0}
+        assert next(r for r in data["rows"] if r["id"] == plaid["id"])["monthly_amount"] == 9.0
 
     def test_anthropic_key_missing_falls_back_to_manual(self, client, auth_headers):
         with _test_get_db() as conn:
@@ -259,3 +262,162 @@ class TestFeeds:
         row = next(r for r in data["rows"] if r["source"] == "auto_anthropic")
         assert data["anthropic"]["configured"] is True
         assert row["monthly_amount"] == 8.0 and row["status"] == "active"
+
+
+# ── review findings ───────────────────────────────────────────────────────────
+
+class TestAdminOnly:
+    @pytest.mark.parametrize("method,path", [
+        ("get", "/api/operating-costs"), ("post", "/api/operating-costs"),
+        ("patch", "/api/operating-costs/1"), ("delete", "/api/operating-costs/1"),
+    ])
+    def test_non_admin_gets_403_and_nothing_is_seeded(self, client, method, path):
+        headers = _other_headers(admin=False)
+        kwargs = {"json": _body()} if method in ("post", "patch") else {}
+        assert getattr(client, method)(path, headers=headers, **kwargs).status_code == 403
+        with _test_get_db() as conn:
+            assert conn.execute("SELECT COUNT(*) AS n FROM operating_costs_seeded").fetchone()["n"] == 0
+            assert conn.execute("SELECT COUNT(*) AS n FROM operating_costs").fetchone()["n"] == 0
+
+
+class TestUpcomingStartsAndRenewals:
+    def test_future_start_in_window_is_listed_but_today_is_not(self):
+        rows = [_row(id=1, service="soon", start_date="2026-12-10"),
+                _row(id=2, service="seed", start_date="2026-11-28"),
+                _row(id=3, service="far", start_date="2027-02-01")]
+        got = upcoming_changes(rows, TODAY)
+        assert [(i["service"], i["kind"]) for i in got] == [("soon", "starts")]
+
+    def test_yearly_renewal_in_the_past_rolls_forward_by_whole_years(self):
+        row = _row(cycle="yearly", renewal_date="2025-12-05")
+        assert next_renewal(row, TODAY) == "2026-12-05"
+        assert next_renewal(row, date(2026, 12, 6)) == "2027-12-05"
+        assert [i["date"] for i in upcoming_changes([row], TODAY)] == ["2026-12-05"]
+
+    def test_renewal_today_and_future_dates_stay_as_entered(self):
+        assert next_renewal(_row(cycle="yearly", renewal_date="2026-11-28"), TODAY) == "2026-11-28"
+        assert next_renewal(_row(cycle="yearly", renewal_date="2027-03-01"), TODAY) == "2027-03-01"
+
+    def test_monthly_rows_do_not_roll_forward(self):
+        assert next_renewal(_row(cycle="monthly", renewal_date="2025-01-01"), TODAY) == "2025-01-01"
+
+    def test_feb_29_renewal_falls_on_feb_28_in_non_leap_years(self):
+        row = _row(cycle="yearly", renewal_date="2024-02-29")
+        assert next_renewal(row, date(2026, 1, 10)) == "2026-02-28"
+        assert next_renewal(row, date(2027, 3, 1)) == "2028-02-29"
+
+    def test_roll_forward_stops_at_the_end_date(self):
+        row = _row(cycle="yearly", renewal_date="2025-12-05", end_date="2026-06-01")
+        assert next_renewal(row, TODAY) is None
+
+
+class TestSourceRules:
+    def test_post_rejects_auto_sources(self, client, auth_headers):
+        for source in ("auto_anthropic", "estimate_plaid"):
+            assert client.post("/api/operating-costs", headers=auth_headers,
+                               json=_body(source=source)).status_code == 422
+
+    def test_post_accepts_estimate(self, client, auth_headers):
+        assert client.post("/api/operating-costs", headers=auth_headers, json=_body(source="estimate")).status_code == 200
+
+    def test_patch_cannot_move_a_row_to_or_from_an_auto_source(self, client, auth_headers):
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        anthropic = next(r for r in rows if r["source"] == "auto_anthropic")
+        plaid = next(r for r in rows if r["source"] == "estimate_plaid")
+        hand = client.post("/api/operating-costs", headers=auth_headers, json=_body()).json()["id"]
+        assert client.patch(f"/api/operating-costs/{anthropic['id']}", headers=auth_headers, json={"source": "manual"}).status_code == 422
+        assert client.patch(f"/api/operating-costs/{plaid['id']}", headers=auth_headers, json={"source": "estimate"}).status_code == 422
+        assert client.patch(f"/api/operating-costs/{hand}", headers=auth_headers, json={"source": "auto_anthropic"}).status_code == 422
+        assert client.patch(f"/api/operating-costs/{hand}", headers=auth_headers, json={"source": "estimate_plaid"}).status_code == 422
+
+    def test_patch_keeping_the_same_auto_source_is_fine(self, client, auth_headers):
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        plaid = next(r for r in rows if r["source"] == "estimate_plaid")
+        assert client.patch(f"/api/operating-costs/{plaid['id']}", headers=auth_headers,
+                            json={"source": "estimate_plaid", "amount": 2}).status_code == 200
+
+
+class TestAnthropicStatus:
+    NOW = datetime(2026, 11, 15, 12, 0, tzinfo=timezone.utc)
+
+    def test_projection_scales_month_to_date_by_days_elapsed(self):
+        got = anthropic_status({"2026-11": 15.0, "2026-10": 20.0}, self.NOW - timedelta(hours=3), True, self.NOW)
+        assert got["projected"] == 30.0          # 15 / 15 days x 30 days
+        assert got["spike"] is True              # 30 >= 20 x 1.25
+        assert got["stale"] is False
+
+    def test_no_spike_below_the_threshold_or_without_last_month(self):
+        assert anthropic_status({"2026-11": 15.0, "2026-10": 25.0}, self.NOW, True, self.NOW)["spike"] is False
+        assert anthropic_status({"2026-11": 15.0}, self.NOW, True, self.NOW)["spike"] is False
+
+    def test_stale_when_key_set_but_no_data_this_month(self):
+        got = anthropic_status({"2026-10": 5.0}, self.NOW, True, self.NOW)
+        assert got["stale"] is True and got["this_month"] is None and got["projected"] is None
+
+    def test_stale_when_last_pull_is_over_two_days_old(self):
+        assert anthropic_status({"2026-11": 1.0}, self.NOW - timedelta(days=3), True, self.NOW)["stale"] is True
+        assert anthropic_status({"2026-11": 1.0}, self.NOW - timedelta(days=1), True, self.NOW)["stale"] is False
+
+    def test_not_stale_when_the_key_is_not_configured(self):
+        assert anthropic_status({}, None, False, self.NOW)["stale"] is False
+
+    def test_endpoint_reports_fetched_at_and_stale(self, client, auth_headers, monkeypatch):
+        monkeypatch.setenv("ANTHROPIC_ADMIN_API_KEY", "sk-ant-admin-test")
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        with _test_get_db() as conn:
+            conn.execute("INSERT INTO operating_cost_usage (source, month, amount, fetched_at) "
+                         "VALUES ('auto_anthropic', ?, 2.0, '2020-01-01 00:00:00')", (month,))
+            conn.commit()
+        got = client.get("/api/operating-costs", headers=auth_headers).json()["anthropic"]
+        assert got["stale"] is True
+        assert got["fetched_at"].startswith("2020-01-01")
+
+
+class TestUsageHistory:
+    def _usage_rows(self, cid):
+        with _test_get_db() as conn:
+            return {r["month"]: r["amount"] for r in conn.execute(
+                "SELECT month, amount FROM operating_cost_usage WHERE source = ?", (f"row:{cid}",))}
+
+    def test_usage_row_amount_is_recorded_on_create_and_update(self, client, auth_headers):
+        month = datetime.now(timezone.utc).strftime("%Y-%m")
+        cid = client.post("/api/operating-costs", headers=auth_headers,
+                          json=_body(cycle="usage", amount=3)).json()["id"]
+        assert self._usage_rows(cid) == {month: 3}
+        client.patch(f"/api/operating-costs/{cid}", headers=auth_headers, json={"amount": 4.5})
+        assert self._usage_rows(cid) == {month: 4.5}
+        client.patch(f"/api/operating-costs/{cid}", headers=auth_headers, json={"amount": None})
+        assert self._usage_rows(cid) == {}
+
+    def test_non_usage_rows_record_no_history(self, client, auth_headers):
+        cid = client.post("/api/operating-costs", headers=auth_headers, json=_body(amount=3)).json()["id"]
+        assert self._usage_rows(cid) == {}
+
+    def test_get_shows_last_and_this_month_once_history_exists(self, client, auth_headers):
+        now = datetime.now(timezone.utc)
+        cid = client.post("/api/operating-costs", headers=auth_headers,
+                          json=_body(cycle="usage", amount=3)).json()["id"]
+        last = (now.replace(day=1) - timedelta(days=1)).strftime("%Y-%m")
+        with _test_get_db() as conn:
+            conn.execute("INSERT INTO operating_cost_usage (source, month, amount) VALUES (?, ?, 1.5)", (f"row:{cid}", last))
+            conn.commit()
+        row = next(r for r in client.get("/api/operating-costs", headers=auth_headers).json()["rows"] if r["id"] == cid)
+        assert row["usage_this_month"] == 3 and row["usage_last_month"] == 1.5
+
+    def test_no_history_yet_is_null(self, client, auth_headers):
+        rows = client.get("/api/operating-costs", headers=auth_headers).json()["rows"]
+        openai = next(r for r in rows if r["service"] == "OpenAI API")
+        assert openai["usage_this_month"] is None and openai["usage_last_month"] is None
+
+    def test_delete_removes_the_history(self, client, auth_headers):
+        cid = client.post("/api/operating-costs", headers=auth_headers,
+                          json=_body(cycle="usage", amount=3)).json()["id"]
+        client.delete(f"/api/operating-costs/{cid}", headers=auth_headers)
+        assert self._usage_rows(cid) == {}
+
+
+def test_a_second_get_does_not_reseed(client, auth_headers):
+    client.get("/api/operating-costs", headers=auth_headers)
+    client.get("/api/operating-costs", headers=auth_headers)
+    with _test_get_db() as conn:
+        assert conn.execute("SELECT COUNT(*) AS n FROM operating_costs").fetchone()["n"] == len(SEED_ROWS)

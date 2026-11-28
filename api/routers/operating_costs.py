@@ -1,5 +1,6 @@
 """Operating costs: what the owner pays each month to run his projects (#183)."""
-from datetime import date, timedelta
+import calendar
+from datetime import date, datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -7,15 +8,19 @@ from pydantic import BaseModel, Field
 
 from api.anthropic_costs import SOURCE as ANTHROPIC_SOURCE, admin_key_configured, month_key
 from api.database import get_db
-from api.dependencies import get_current_user
+from api.dependencies import admin_required
 
 router = APIRouter(prefix="/api/operating-costs", tags=["operating-costs"])
 
 Category = Literal["hosting", "api", "domain", "subscription", "backup"]
 Cycle = Literal["monthly", "yearly", "one_time", "usage"]
 Source = Literal["manual", "estimate", "auto_anthropic", "estimate_plaid"]
+HandSource = Literal["manual", "estimate"]
+AUTO_SOURCES = ("auto_anthropic", "estimate_plaid")
 
 UPCOMING_DAYS = 30
+STALE_AFTER = timedelta(days=2)
+SPIKE_RATIO = 1.25
 
 # (service, project, category, amount, cycle, source, notes, end_date). Amounts come
 # from the projects' own docs; None means "needs your amount" and the note says what to enter.
@@ -69,7 +74,7 @@ class CostCreate(BaseModel):
     start_date: date | None = None
     end_date: date | None = None
     renewal_date: date | None = None
-    source: Source = "manual"
+    source: HandSource = "manual"
     notes: str | None = Field(default=None, max_length=500)
 
 
@@ -119,14 +124,38 @@ def compute_row(row: dict, today: date, usage: dict[str, float], plaid_items: in
             "display_amount": amount}
 
 
+def next_renewal(row: dict, today: date) -> str | None:
+    """The row's next renewal date. A yearly row whose date has passed rolls forward by
+    whole years (a Feb 29 renewal falls on Feb 28 in non-leap years), until its end date."""
+    when = row["renewal_date"]
+    if not when or row["cycle"] != "yearly" or when >= today.isoformat():
+        return when
+    anchor = date.fromisoformat(when)
+    year = today.year
+    while True:
+        day = min(anchor.day, calendar.monthrange(year, anchor.month)[1])
+        candidate = date(year, anchor.month, day)
+        if candidate >= today:
+            break
+        year += 1
+    if row["end_date"] and candidate.isoformat() > row["end_date"]:
+        return None
+    return candidate.isoformat()
+
+
 def upcoming_changes(rows: list[dict], today: date, days: int = UPCOMING_DAYS) -> list[dict]:
-    """Renewals and end dates from today through today + days, soonest first."""
+    """Renewals, end dates and future start dates within the next `days` days, soonest first.
+
+    A start date counts only once it is after today: seed rows start today.
+    """
     first, last = today.isoformat(), (today + timedelta(days=days)).isoformat()
+    tomorrow = (today + timedelta(days=1)).isoformat()
     items = []
     for row in rows:
-        for field, kind in (("renewal_date", "renewal"), ("end_date", "ends")):
-            when = row[field]
-            if when and first <= when <= last:
+        for when, kind, floor in ((next_renewal(row, today), "renewal", first),
+                                  (row["end_date"], "ends", first),
+                                  (row["start_date"], "starts", tomorrow)):
+            if when and floor <= when <= last:
                 items.append({"id": row["id"], "service": row["service"], "project": row["project"],
                               "date": when, "kind": kind})
     return sorted(items, key=lambda i: (i["date"], i["service"]))
@@ -135,7 +164,8 @@ def upcoming_changes(rows: list[dict], today: date, days: int = UPCOMING_DAYS) -
 def build_summary(rows: list[dict], today: date, usage: dict[str, float], plaid_items: int,
                   anthropic_configured: bool) -> dict:
     """Rows with their computed fields, the monthly total, the unknown count and upcoming changes."""
-    out = [{**row, **compute_row(row, today, usage, plaid_items, anthropic_configured)} for row in rows]
+    out = [{**row, **compute_row(row, today, usage, plaid_items, anthropic_configured),
+            "next_renewal": next_renewal(row, today)} for row in rows]
     total = sum(r["monthly_amount"] for r in out if r["status"] == "active")
     return {
         "rows": out,
@@ -146,6 +176,8 @@ def build_summary(rows: list[dict], today: date, usage: dict[str, float], plaid_
 
 
 def _seed_if_needed(conn, username: str, today: date) -> None:
+    if conn.execute("SELECT 1 FROM operating_costs_seeded WHERE username = ?", (username,)).fetchone():
+        return
     claimed = conn.execute(
         "INSERT OR IGNORE INTO operating_costs_seeded (username) VALUES (?)", (username,)
     ).rowcount
@@ -159,56 +191,106 @@ def _seed_if_needed(conn, username: str, today: date) -> None:
     )
 
 
-def _ensure_owned(conn, cost_id: int, username: str) -> None:
+def _load_owned(conn, cost_id: int, username: str) -> dict:
     row = conn.execute(
-        "SELECT 1 FROM operating_costs WHERE id = ? AND username = ?", (cost_id, username)
+        "SELECT * FROM operating_costs WHERE id = ? AND username = ?", (cost_id, username)
     ).fetchone()
     if row is None:
         raise HTTPException(status_code=404, detail="Cost not found")
+    return dict(row)
 
 
 def _iso(value: date | None) -> str | None:
     return value.isoformat() if value else None
 
 
+def _as_datetime(value) -> datetime | None:
+    """A DATETIME column comes back as a datetime in production and as text in tests."""
+    if value is None:
+        return None
+    if not isinstance(value, datetime):
+        value = datetime.fromisoformat(str(value).replace(" ", "T"))
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value
+
+
+def _record_row_usage(conn, cost_id: int, cycle: str, amount: float | None, today: date) -> None:
+    """Remember this month's amount of a hand-entered usage row, so months can be compared."""
+    source, month = f"row:{cost_id}", month_key(today)
+    if cycle != "usage":
+        return
+    if amount is None:
+        conn.execute("DELETE FROM operating_cost_usage WHERE source = ? AND month = ?", (source, month))
+        return
+    conn.execute(
+        "INSERT INTO operating_cost_usage (source, month, amount, fetched_at) "
+        "VALUES (?, ?, ?, CURRENT_TIMESTAMP) ON CONFLICT(source, month) DO UPDATE SET "
+        "amount = excluded.amount, fetched_at = excluded.fetched_at",
+        (source, month, amount),
+    )
+
+
+def anthropic_status(usage: dict[str, float], fetched_at: datetime | None, configured: bool,
+                     now: datetime) -> dict:
+    """The Anthropic feed's numbers for the panel: this and last month, a projection
+    of this month from the days elapsed, whether it runs well above last month, and
+    whether the feed looks broken (key set but no data this month, or data over 2 days old)."""
+    today = now.date()
+    this_month = usage.get(month_key(today))
+    last_month = usage.get(month_key(today.replace(day=1) - timedelta(days=1)))
+    projected = None
+    if this_month is not None:
+        projected = round(this_month / today.day * calendar.monthrange(today.year, today.month)[1], 2)
+    return {
+        "configured": configured,
+        "this_month": this_month,
+        "last_month": last_month,
+        "projected": projected,
+        "spike": bool(projected is not None and last_month and projected >= last_month * SPIKE_RATIO),
+        "fetched_at": fetched_at.isoformat() if fetched_at else None,
+        "stale": configured and (this_month is None or fetched_at is None
+                                 or now - fetched_at > STALE_AFTER),
+    }
+
+
 @router.get("")
-async def list_costs(user: str = Depends(get_current_user)):
-    today = date.today()
+async def list_costs(user: str = Depends(admin_required)):
+    now = datetime.now(timezone.utc)
+    today = now.date()
     with get_db() as conn:
         _seed_if_needed(conn, user, today)
         rows = [dict(r) for r in conn.execute(
             "SELECT * FROM operating_costs WHERE username = ? ORDER BY project, service, id", (user,)
         ).fetchall()]
         usage_rows = conn.execute(
-            "SELECT month, amount, fetched_at FROM operating_cost_usage WHERE source = ?",
-            (ANTHROPIC_SOURCE,),
+            "SELECT source, month, amount, fetched_at FROM operating_cost_usage "
+            "WHERE source = ? OR source LIKE 'row:%'", (ANTHROPIC_SOURCE,),
         ).fetchall()
-        # plaid_items has no owner column: the household shares its connections.
-        # error_code is set while an item is disconnected, so only clean items count.
-        plaid_count = conn.execute(
-            "SELECT COUNT(*) AS n FROM plaid_items WHERE error_code IS NULL"
-        ).fetchone()["n"]
-    usage = {r["month"]: r["amount"] for r in usage_rows}
+        # plaid_items has no owner column: the household shares its connections. Plaid
+        # bills items in an error state too, and a disconnect deletes the row.
+        plaid_count = conn.execute("SELECT COUNT(*) AS n FROM plaid_items").fetchone()["n"]
+    feed = [r for r in usage_rows if r["source"] == ANTHROPIC_SOURCE]
+    usage = {r["month"]: r["amount"] for r in feed}
     configured = admin_key_configured()
     summary = build_summary(rows, today, usage, plaid_count, configured)
-    last = today.replace(day=1) - timedelta(days=1)
-    fetched = [str(r["fetched_at"]) for r in usage_rows if r["fetched_at"]]
-    summary["anthropic"] = {
-        "configured": configured,
-        "this_month": usage.get(month_key(today)),
-        "last_month": usage.get(month_key(last)),
-        "fetched_at": max(fetched) if fetched else None,
-    }
+    history = {(r["source"], r["month"]): r["amount"] for r in usage_rows}
+    this_key = month_key(today)
+    last_key = month_key(today.replace(day=1) - timedelta(days=1))
+    for row in summary["rows"]:
+        if row["cycle"] == "usage" and row["source"] != "auto_anthropic":
+            row["usage_this_month"] = history.get((f"row:{row['id']}", this_key))
+            row["usage_last_month"] = history.get((f"row:{row['id']}", last_key))
+    fetched = [t for t in (_as_datetime(r["fetched_at"]) for r in feed) if t]
+    summary["anthropic"] = anthropic_status(usage, max(fetched) if fetched else None, configured, now)
     summary["plaid"] = {
-        "active_items": plaid_count,
+        "items": plaid_count,
         "per_item_price": next((r["amount"] for r in rows if r["source"] == "estimate_plaid"), None),
     }
     return summary
 
 
 @router.post("")
-async def create_cost(req: CostCreate, user: str = Depends(get_current_user)):
-    today = date.today()
+async def create_cost(req: CostCreate, user: str = Depends(admin_required)):
+    today = datetime.now(timezone.utc).date()
     with get_db() as conn:
         cur = conn.execute(
             "INSERT INTO operating_costs (username, service, project, category, amount, cycle, "
@@ -216,11 +298,12 @@ async def create_cost(req: CostCreate, user: str = Depends(get_current_user)):
             (user, req.service.strip(), req.project.strip(), req.category, req.amount, req.cycle,
              _iso(req.start_date or today), _iso(req.end_date), _iso(req.renewal_date), req.source, req.notes),
         )
+        _record_row_usage(conn, cur.lastrowid, req.cycle, req.amount, today)
     return {"ok": True, "id": cur.lastrowid}
 
 
 @router.patch("/{cost_id}")
-async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(get_current_user)):
+async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(admin_required)):
     changes = {k: getattr(req, k) for k in req.model_fields_set}
     for required in ("service", "project", "category", "cycle", "source", "start_date"):
         if required in changes and changes[required] is None:
@@ -232,7 +315,10 @@ async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(get_cur
         if field in changes:
             changes[field] = changes[field].strip()
     with get_db() as conn:
-        _ensure_owned(conn, cost_id, user)
+        current = _load_owned(conn, cost_id, user)
+        new_source = changes.get("source", current["source"])
+        if new_source != current["source"] and (new_source in AUTO_SOURCES or current["source"] in AUTO_SOURCES):
+            raise HTTPException(status_code=422, detail="The source of this row cannot be changed")
         if changes:
             # Column names come from the CostUpdate model fields, never from the request.
             sets = ", ".join(f"{col} = ?" for col in changes)
@@ -241,12 +327,17 @@ async def update_cost(cost_id: int, req: CostUpdate, user: str = Depends(get_cur
                 "WHERE id = ? AND username = ?",
                 (*changes.values(), cost_id, user),
             )
+            if current["source"] not in AUTO_SOURCES and ("amount" in changes or "cycle" in changes):
+                _record_row_usage(conn, cost_id, changes.get("cycle", current["cycle"]),
+                                  changes.get("amount", current["amount"]),
+                                  datetime.now(timezone.utc).date())
     return {"ok": True, "id": cost_id}
 
 
 @router.delete("/{cost_id}")
-async def delete_cost(cost_id: int, user: str = Depends(get_current_user)):
+async def delete_cost(cost_id: int, user: str = Depends(admin_required)):
     with get_db() as conn:
-        _ensure_owned(conn, cost_id, user)
+        _load_owned(conn, cost_id, user)
         conn.execute("DELETE FROM operating_costs WHERE id = ? AND username = ?", (cost_id, user))
+        conn.execute("DELETE FROM operating_cost_usage WHERE source = ?", (f"row:{cost_id}",))
     return {"ok": True, "id": cost_id}
